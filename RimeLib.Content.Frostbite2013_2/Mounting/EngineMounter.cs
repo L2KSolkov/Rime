@@ -1,3 +1,5 @@
+using System.Linq;
+using System.IO;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -326,6 +328,18 @@ public class EngineMounter : IEngineMounter
     }
 
     /// <summary>
+    /// A file to keep the partition GUID index in between runs (null: none). Reading every partition's header takes
+    /// minutes on a full mount (patched superbundles replay their manifests per read); the index only changes with
+    /// the install, so it is reused while <see cref="GuidIndexCacheStamp"/> matches. Only used when everything pending
+    /// is covered by it - a full mount.
+    /// </summary>
+    public static string? GuidIndexCachePath { get; set; }
+
+    public static string GuidIndexCacheStamp { get; set; } = "";
+
+    private bool m_GuidCacheTried;
+
+    /// <summary>
     /// Reads the GUIDs of partitions mounted since the last call into the GUID index.
     /// </summary>
     private void IndexPendingPartitionGuids()
@@ -339,28 +353,82 @@ public class EngineMounter : IEngineMounter
             while (m_PendingPartitionGuids.TryDequeue(out var s_Entry))
                 s_Pending.Add(s_Entry);
 
-            // Superbundles mounted in parallel queue their partitions interleaved.
-            s_Pending = s_Pending.OrderBy(p_P => SuperbundleIndex(p_P.Variant)).ToList();
+            // the cached index, when it covers every partition pending
+            if (!m_GuidCacheTried && GuidIndexCachePath != null && File.Exists(GuidIndexCachePath))
+            {
+                m_GuidCacheTried = true;
+                var s_Cached = new Dictionary<GUID, string>();
+                var s_Names = new HashSet<string>(StringComparer.Ordinal);
+                using (var s_In = new StreamReader(GuidIndexCachePath))
+                {
+                    if (s_In.ReadLine() == GuidIndexCacheStamp)
+                    {
+                        string? s_Line;
+                        while ((s_Line = s_In.ReadLine()) != null)
+                        {
+                            var s_Tab = s_Line.IndexOf('	');
+                            if (s_Tab <= 0) continue;
+                            s_Cached[new GUID(s_Line[..s_Tab])] = s_Line[(s_Tab + 1)..];
+                            s_Names.Add(s_Line[(s_Tab + 1)..]);
+                        }
+                    }
+                }
+                if (s_Cached.Count > 0 && s_Pending.All(p_P => s_Names.Contains(p_P.Name)))
+                {
+                    foreach (var (s_Guid, s_Name) in s_Cached)
+                        m_MountedEbxPartitionsGuids[s_Guid] = s_Name;
+                    return;
+                }
+            }
+            m_GuidCacheTried = true;
 
-            // Read in parallel, then apply in mount order, so a GUID shared by two partitions resolves
-            // to the one mounted last.
-            var s_Guids = new GUID?[s_Pending.Count];
-            Parallel.For(0, s_Pending.Count, i =>
+            // One read per partition (a partition ships in many bundles, every copy with the same header): the cas
+            // copy where there is one, read directly rather than replayed from a patched superbundle. Kept in mount
+            // order, so a GUID shared by two partitions resolves to the one mounted last.
+            var s_Last = new Dictionary<string, int>(StringComparer.Ordinal);
+            var s_Best = new Dictionary<string, IObjectVariant>(StringComparer.Ordinal);
+            s_Pending = s_Pending.OrderBy(p_P => SuperbundleIndex(p_P.Variant)).ToList();
+            for (var i = 0; i < s_Pending.Count; i++)
+            {
+                var (s_V, s_N) = s_Pending[i];
+                s_Last[s_N] = i;
+                if (!s_Best.TryGetValue(s_N, out var s_B) || (!s_B.Cas && s_V.Cas))
+                    s_Best[s_N] = s_V;
+            }
+            var s_Order = s_Last.OrderBy(p_P => p_P.Value).Select(p_P => p_P.Key).ToList();
+
+            var s_Guids = new GUID?[s_Order.Count];
+            Parallel.For(0, s_Order.Count, i =>
             {
                 try
                 {
-                    s_Guids[i] = EbxReader.GetPartitionGuid(s_Pending[i].Variant);
+                    s_Guids[i] = EbxReader.GetPartitionGuid(s_Best[s_Order[i]]);
                 }
                 catch (Exception s_Exception)
                 {
-                    Debug.WriteLine($"Could not read the partition GUID of {s_Pending[i].Name}: {s_Exception.Message}");
+                    Debug.WriteLine($"Could not read the partition GUID of {s_Order[i]}: {s_Exception.Message}");
                 }
             });
 
-            for (var i = 0; i < s_Pending.Count; i++)
+            for (var i = 0; i < s_Order.Count; i++)
             {
                 if (s_Guids[i] is { } s_Guid)
-                    m_MountedEbxPartitionsGuids[s_Guid] = s_Pending[i].Name;
+                    m_MountedEbxPartitionsGuids[s_Guid] = s_Order[i];
+            }
+
+            if (GuidIndexCachePath != null)
+            {
+                try
+                {
+                    using var s_Out = new StreamWriter(GuidIndexCachePath);
+                    s_Out.WriteLine(GuidIndexCacheStamp);
+                    foreach (var (s_Guid, s_Name) in m_MountedEbxPartitionsGuids)
+                        s_Out.WriteLine(s_Guid + "	" + s_Name);
+                }
+                catch (Exception s_Exception)
+                {
+                    Console.Error.WriteLine($"Could not write the GUID index cache {GuidIndexCachePath}: {s_Exception.Message}");
+                }
             }
         }
     }
